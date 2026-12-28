@@ -475,7 +475,7 @@ test("GET /api/code enforces 15s spacing and 8-scan cap on on-demand Apps Script
     async () => {
       // 8th scan runs (>= 15s elapsed and scanCount was 7)
       await worker.fetch(
-        new Request("https://relay.example/api/code", { headers: { Cookie: partnerCookieOrAdmin(cookiePair) } }),
+        new Request("https://relay.example/api/code", { headers: { Cookie: cookiePair } }),
         env,
       );
       // Wait 0ms: scanCount is now 8 -> must NOT scan again
@@ -514,10 +514,6 @@ test("GET /api/code enforces 15s spacing and 8-scan cap on on-demand Apps Script
   );
   assert.equal(scanCalls, 1);
 });
-
-function partnerCookieOrAdmin(c) {
-  return c;
-}
 
 test("manual admin code submission and DELETE /api/code work cleanly", async () => {
   const env = makeEnv();
@@ -581,4 +577,46 @@ test("manual admin code submission and DELETE /api/code work cleanly", async () 
     )
   ).json();
   assert.equal(afterDel.code, null);
+});
+
+test("UI pages enforce strict zero-inline CSP, noindex, valid static JS, and no innerHTML", async () => {
+  const env = makeEnv();
+  const expectedCsp =
+    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+
+  for (const [route, scriptSrc] of [
+    ["/", "/partner.js"],
+    ["/admin", "/admin.js"],
+  ]) {
+    const res = await worker.fetch(new Request(`https://relay.example${route}`), env);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("Content-Type"), "text/html; charset=utf-8");
+    assert.equal(res.headers.get("Content-Security-Policy"), expectedCsp);
+    assert.equal(res.headers.get("Cache-Control"), "no-store");
+    const html = await res.text();
+    assert.match(html, /<meta name="robots" content="noindex, nofollow">/);
+    assert.match(html, /<link rel="stylesheet" href="\/styles\.css">/);
+    assert.match(html, new RegExp(`<script src="${scriptSrc.replace(/\./g, "\\.")}" defer></script>`));
+    assert.doesNotMatch(html, /<style\b/i);
+    // Ensure no inline script body exists
+    const inlineScripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].filter(
+      (m) => m[1].trim().length > 0,
+    );
+    assert.equal(inlineScripts.length, 0);
+  }
+
+  const cssRes = await worker.fetch(new Request("https://relay.example/styles.css"), env);
+  assert.equal(cssRes.status, 200);
+  assert.equal(cssRes.headers.get("Content-Type"), "text/css; charset=utf-8");
+  assert.equal(cssRes.headers.get("Cache-Control"), "no-store");
+
+  for (const jsRoute of ["/partner.js", "/admin.js"]) {
+    const jsRes = await worker.fetch(new Request(`https://relay.example${jsRoute}`), env);
+    assert.equal(jsRes.status, 200);
+    assert.equal(jsRes.headers.get("Content-Type"), "application/javascript; charset=utf-8");
+    assert.equal(jsRes.headers.get("Cache-Control"), "no-store");
+    const jsSource = await jsRes.text();
+    assert.doesNotThrow(() => new Function(jsSource));
+    assert.doesNotMatch(jsSource, /innerHTML/);
+  }
 });

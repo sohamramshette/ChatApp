@@ -24,6 +24,15 @@ import {
   setRequestCooldown,
 } from "./store.js";
 import { callAppsScript, maybeTriggerOnDemandScan, sendResendAlert } from "./integrations.js";
+import {
+  ADMIN_JS,
+  HTML_CSP,
+  PARTNER_JS,
+  ROBOTS_TXT,
+  STYLES_CSS,
+  renderAdminHtml,
+  renderPartnerHtml,
+} from "./ui.js";
 
 const SECURITY_HEADERS = {
   "Cache-Control": "no-store",
@@ -31,8 +40,6 @@ const SECURITY_HEADERS = {
   "X-Frame-Options": "DENY",
   "Referrer-Policy": "no-referrer",
 };
-
-const ROBOTS_TXT = "User-agent: *\nDisallow: /\n";
 
 function withHeaders(body, { status = 200, contentType = "text/plain; charset=utf-8", extra = {} } = {}) {
   return new Response(body, {
@@ -93,6 +100,32 @@ export default {
 
     if (pathname === "/robots.txt" && method === "GET") {
       return withHeaders(ROBOTS_TXT);
+    }
+
+    if (pathname === "/" && method === "GET") {
+      return withHeaders(renderPartnerHtml(), {
+        contentType: "text/html; charset=utf-8",
+        extra: { "Content-Security-Policy": HTML_CSP },
+      });
+    }
+
+    if (pathname === "/admin" && method === "GET") {
+      return withHeaders(renderAdminHtml(), {
+        contentType: "text/html; charset=utf-8",
+        extra: { "Content-Security-Policy": HTML_CSP },
+      });
+    }
+
+    if (pathname === "/styles.css" && method === "GET") {
+      return withHeaders(STYLES_CSS, { contentType: "text/css; charset=utf-8" });
+    }
+
+    if (pathname === "/partner.js" && method === "GET") {
+      return withHeaders(PARTNER_JS, { contentType: "application/javascript; charset=utf-8" });
+    }
+
+    if (pathname === "/admin.js" && method === "GET") {
+      return withHeaders(ADMIN_JS, { contentType: "application/javascript; charset=utf-8" });
     }
 
     if (pathname === "/api/me" && method === "GET") {
