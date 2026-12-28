@@ -347,6 +347,9 @@ export const PARTNER_JS = `
   var countdownBar = document.getElementById("countdown-bar");
   var copyBtn = document.getElementById("copy-btn");
   var clearBtn = document.getElementById("clear-btn");
+  var fetchBtn = document.getElementById("fetch-btn");
+  var fetchNewerBtn = document.getElementById("fetch-newer-btn");
+  var fetchStatus = document.getElementById("fetch-status");
   var requestBtn = document.getElementById("request-btn");
   var requestStatus = document.getElementById("request-status");
   var actionError = document.getElementById("action-error");
@@ -357,7 +360,10 @@ export const PARTNER_JS = `
   var pollTimer = null;
   var tickTimer = null;
   var cooldownUntilMs = 0;
+  var checkCooldownUntilMs = 0;
+  var isCheckingNow = false;
   var copyResetTimer = null;
+  var fetchStatusTimer = null;
   var lastAlertMode = null;
 
   function serverNow() {
@@ -382,6 +388,10 @@ export const PARTNER_JS = `
     activeCode = null;
     pendingRequest = null;
     lastAlertMode = null;
+    checkCooldownUntilMs = 0;
+    isCheckingNow = false;
+    fetchStatus.classList.add("hidden");
+    fetchStatus.textContent = "";
     lockCard.classList.remove("hidden");
     appCard.classList.add("hidden");
     lockBtn.classList.add("hidden");
@@ -398,10 +408,48 @@ export const PARTNER_JS = `
     fetchCode();
   }
 
+  function showFetchMessage(msg, autoHideMs) {
+    if (fetchStatusTimer) {
+      clearTimeout(fetchStatusTimer);
+      fetchStatusTimer = null;
+    }
+    if (!msg) {
+      fetchStatus.classList.add("hidden");
+      fetchStatus.textContent = "";
+      return;
+    }
+    fetchStatus.textContent = msg;
+    fetchStatus.classList.remove("hidden");
+    if (autoHideMs) {
+      fetchStatusTimer = setTimeout(function () {
+        fetchStatus.classList.add("hidden");
+        fetchStatus.textContent = "";
+      }, autoHideMs);
+    }
+  }
+
   function render() {
     var now = serverNow();
     if (activeCode && now >= activeCode.expiresAt) {
       activeCode = null;
+    }
+
+    var checkLeft = Math.max(0, Math.ceil((checkCooldownUntilMs - Date.now()) / 1000));
+    if (isCheckingNow) {
+      fetchBtn.disabled = true;
+      fetchBtn.textContent = "Checking Gmail\u2026";
+      fetchNewerBtn.disabled = true;
+      fetchNewerBtn.textContent = "Checking Gmail\u2026";
+    } else if (checkLeft > 0) {
+      fetchBtn.disabled = true;
+      fetchBtn.textContent = "Fetch latest code (" + checkLeft + "s)";
+      fetchNewerBtn.disabled = true;
+      fetchNewerBtn.textContent = "Fetch newer code (" + checkLeft + "s)";
+    } else {
+      fetchBtn.disabled = false;
+      fetchBtn.textContent = "Fetch latest code";
+      fetchNewerBtn.disabled = false;
+      fetchNewerBtn.textContent = "Fetch newer code";
     }
 
     if (activeCode) {
@@ -419,10 +467,10 @@ export const PARTNER_JS = `
       var cooldownLeft = Math.max(0, Math.ceil((cooldownUntilMs - Date.now()) / 1000));
       if (cooldownLeft > 0) {
         requestBtn.disabled = true;
-        requestBtn.textContent = "Wait " + cooldownLeft + "s";
+        requestBtn.textContent = "Alert sent \u00b7 wait " + cooldownLeft + "s";
       } else {
         requestBtn.disabled = false;
-        requestBtn.textContent = "Need a code?";
+        requestBtn.textContent = "Need a code? (alert owner)";
       }
 
       if (pendingRequest) {
@@ -578,6 +626,58 @@ export const PARTNER_JS = `
     }
   });
 
+  async function fetchLatestCode() {
+    if (isCheckingNow) return;
+    actionError.textContent = "";
+    isCheckingNow = true;
+    showFetchMessage("Checking Gmail for the latest code\u2026");
+    render();
+    try {
+      var res = await fetch("/api/check", { method: "POST" });
+      if (res.status === 401) {
+        showLocked();
+        return;
+      }
+      var data = await res.json();
+      if (res.status === 429) {
+        var wait = Number(data.retryAfterSeconds) || 5;
+        checkCooldownUntilMs = Date.now() + wait * 1000;
+        showFetchMessage("Wait " + wait + "s before checking again.", 3000);
+        return;
+      }
+      if (!res.ok) {
+        showFetchMessage("");
+        actionError.textContent = data.error || "Could not check Gmail.";
+        return;
+      }
+      if (typeof data.serverTime === "number") {
+        clockOffsetMs = data.serverTime - Date.now();
+      }
+      checkCooldownUntilMs = Date.now() + (Number(data.cooldownSeconds) || 5) * 1000;
+      activeCode = data.code || null;
+      pendingRequest = data.pendingRequest || null;
+      if (data.found && data.code) {
+        lastAlertMode = null;
+        showFetchMessage("Latest code loaded!", 4000);
+      } else if (data.onDemandConfigured === false) {
+        showFetchMessage("Auto Gmail check is not configured yet.", 4000);
+      } else if (activeCode) {
+        showFetchMessage("No newer code yet \u2014 still showing the latest.", 4000);
+      } else {
+        showFetchMessage("No new code found yet. Try again in a few seconds.", 4500);
+      }
+    } catch (_err) {
+      showFetchMessage("");
+      actionError.textContent = "Connection error. Please try again.";
+    } finally {
+      isCheckingNow = false;
+      render();
+    }
+  }
+
+  fetchBtn.addEventListener("click", fetchLatestCode);
+  fetchNewerBtn.addEventListener("click", fetchLatestCode);
+
   requestBtn.addEventListener("click", async function () {
     actionError.textContent = "";
     requestBtn.disabled = true;
@@ -708,6 +808,10 @@ export const ADMIN_JS = `
     activeCode = null;
     pendingRequest = null;
     lastAlertMode = null;
+    checkCooldownUntilMs = 0;
+    isCheckingNow = false;
+    fetchStatus.classList.add("hidden");
+    fetchStatus.textContent = "";
     lockCard.classList.remove("hidden");
     adminCard.classList.add("hidden");
     lockBtn.classList.add("hidden");
@@ -946,8 +1050,9 @@ export function renderPartnerHtml() {
     <section id="app-card" class="card stack hidden">
       <div id="waiting-state" class="stack center">
         <h1>No active code</h1>
-        <p class="muted">Tap below right after Instagram emails the code &mdash; we&rsquo;ll check automatically.</p>
-        <button id="request-btn" class="btn btn-primary" type="button">Need a code?</button>
+        <p class="muted">Tap fetch right after Instagram emails the code, or alert the owner if it came on WhatsApp.</p>
+        <button id="fetch-btn" class="btn btn-primary" type="button">Fetch latest code</button>
+        <button id="request-btn" class="btn btn-secondary" type="button">Need a code? (alert owner)</button>
         <p id="request-status" class="banner banner-ok hidden" role="status"></p>
       </div>
 
@@ -964,8 +1069,10 @@ export function renderPartnerHtml() {
           <button id="copy-btn" class="btn btn-primary" type="button">Copy</button>
           <button id="clear-btn" class="btn btn-secondary" type="button">Got it &middot; Clear</button>
         </div>
+        <button id="fetch-newer-btn" class="btn btn-secondary" type="button">Fetch newer code</button>
       </div>
 
+      <p id="fetch-status" class="muted small center hidden" role="status"></p>
       <p id="action-error" class="error center" role="alert"></p>
     </section>
   </main>

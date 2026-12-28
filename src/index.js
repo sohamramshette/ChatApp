@@ -9,11 +9,13 @@ import {
   verifySession,
 } from "./security.js";
 import {
+  CHECK_COOLDOWN_SECONDS,
   MAX_ON_DEMAND_SCANS,
   REQUEST_COOLDOWN_SECONDS,
   clearCode,
   clearLoginFailures,
   getActiveCode,
+  getCheckCooldownRemaining,
   getPendingRequest,
   getRequestCooldownRemaining,
   isLoginRateLimited,
@@ -21,6 +23,7 @@ import {
   recordLoginFailure,
   saveCode,
   savePendingRequest,
+  setCheckCooldown,
   setRequestCooldown,
 } from "./store.js";
 import { callAppsScript, maybeTriggerOnDemandScan, sendResendAlert } from "./integrations.js";
@@ -208,6 +211,75 @@ export default {
       }
       await clearCode(kv);
       return json({ ok: true });
+    }
+
+    if (pathname === "/api/check" && method === "POST") {
+      const auth = await requireRole(request, config, ["partner", "admin"]);
+      if (auth.error) return auth.error;
+      if (!isSameOrigin(request)) {
+        return json({ error: "Invalid origin" }, 403);
+      }
+
+      const retryAfterSeconds = await getCheckCooldownRemaining(kv, nowMs);
+      if (retryAfterSeconds > 0) {
+        return json({ error: "Please wait a moment before checking again", retryAfterSeconds }, 429);
+      }
+      await setCheckCooldown(kv, nowMs);
+
+      if (config.appsScriptWebhookUrl) {
+        const result = await callAppsScript(config, {
+          action: "check_code",
+          maxAgeMs: config.codeTtlSeconds * 1000,
+          sendAlertIfMissing: false,
+          includeProcessed: true,
+          requestedAt: nowMs,
+        });
+        const checkNow = Date.now();
+        if (result.ok && result.data.found === true) {
+          const normalized = normalizeCode(result.data.code);
+          const receivedAt =
+            typeof result.data.receivedAt === "number" &&
+            Number.isFinite(result.data.receivedAt) &&
+            result.data.receivedAt > 0
+              ? result.data.receivedAt
+              : checkNow;
+          if (normalized) {
+            const saved = await saveCode(kv, {
+              code: normalized,
+              source: "email",
+              createdAtMs: receivedAt,
+              ttlSeconds: config.codeTtlSeconds,
+              nowMs: checkNow,
+            });
+            if (saved.code) {
+              return json({
+                ok: true,
+                found: true,
+                code: saved.code,
+                pendingRequest: null,
+                onDemandConfigured: true,
+                cooldownSeconds: CHECK_COOLDOWN_SECONDS,
+                serverTime: checkNow,
+              });
+            }
+          }
+        }
+      }
+
+      const finalNow = Date.now();
+      const [currentCode, currentPending] = await Promise.all([
+        getActiveCode(kv, finalNow),
+        getPendingRequest(kv),
+      ]);
+      return json({
+        ok: true,
+        found: false,
+        code: currentCode,
+        pendingRequest: formatPendingSummary(currentPending, config),
+        onDemandConfigured: Boolean(config.appsScriptWebhookUrl),
+        cooldownSeconds: CHECK_COOLDOWN_SECONDS,
+        serverTime: finalNow,
+      });
     }
 
     if (pathname === "/api/request" && method === "POST") {

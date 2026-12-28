@@ -629,6 +629,112 @@ test("UI pages enforce strict zero-inline CSP, noindex, valid static JS, and no 
   assert.match(partnerJs, /if\s*\(!document\.execCommand\("copy"\)\)/);
   // Sticky alertMode must survive render() instead of being overwritten by generic copy
   assert.match(partnerJs, /lastAlertMode/);
+  // Partner page includes dedicated "Fetch latest code" button wired to /api/check
+  const homeHtml = await (await worker.fetch(new Request("https://relay.example/"), env)).text();
+  assert.match(homeHtml, /id="fetch-btn"/);
+  assert.match(homeHtml, /id="fetch-newer-btn"/);
+  assert.match(partnerJs, /\/api\/check/);
+});
+
+test("POST /api/check fetches latest Gmail code on demand without emailing, respects 5s cooldown, and blocks CSRF/unauth", async () => {
+  const env = makeEnv({
+    APPS_SCRIPT_WEBHOOK_URL: "https://script.google.com/macros/s/demo/exec",
+    RESEND_API_KEY: "re_test_key",
+    ALERT_TO_EMAIL: "owner@gmail.com",
+  });
+
+  // Unauthenticated -> 401
+  assert.equal(
+    (
+      await worker.fetch(
+        new Request("https://relay.example/api/check", { method: "POST" }),
+        env,
+      )
+    ).status,
+    401,
+  );
+
+  const { cookiePair } = await login(env, "partner", "partner-pass-123");
+
+  // Cross-origin CSRF -> 403
+  assert.equal(
+    (
+      await worker.fetch(
+        new Request("https://relay.example/api/check", {
+          method: "POST",
+          headers: { Cookie: cookiePair, Origin: "https://evil.example" },
+        }),
+        env,
+      )
+    ).status,
+    403,
+  );
+
+  // Calls Apps Script with sendAlertIfMissing: false and never calls Resend
+  const seen = [];
+  await withMockFetch(
+    async (url, init) => {
+      seen.push({ url: String(url), body: JSON.parse(init.body) });
+      return new Response(
+        JSON.stringify({ ok: true, found: true, code: "741852", receivedAt: Date.now() - 4_000 }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    },
+    async () => {
+      const res = await worker.fetch(
+        new Request("https://relay.example/api/check", {
+          method: "POST",
+          headers: { Cookie: cookiePair, Origin: "https://relay.example" },
+        }),
+        env,
+      );
+      assert.equal(res.status, 200);
+      const data = await res.json();
+      assert.equal(data.ok, true);
+      assert.equal(data.found, true);
+      assert.equal(data.code.value, "741852");
+      assert.equal(data.cooldownSeconds, 5);
+
+      // Immediate second click hits 5s cooldown
+      const second = await worker.fetch(
+        new Request("https://relay.example/api/check", {
+          method: "POST",
+          headers: { Cookie: cookiePair, Origin: "https://relay.example" },
+        }),
+        env,
+      );
+      assert.equal(second.status, 429);
+      const err = await second.json();
+      assert.ok(err.retryAfterSeconds >= 1 && err.retryAfterSeconds <= 5);
+    },
+  );
+
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].url, env.APPS_SCRIPT_WEBHOOK_URL);
+  assert.equal(seen[0].body.action, "check_code");
+  assert.equal(seen[0].body.sendAlertIfMissing, false);
+  assert.equal(seen[0].body.includeProcessed, true);
+
+  // Clear cooldown and verify found:false preserves existing active code and does not create request:pending
+  await env.RELAY_KV.delete("ratelimit:check");
+  await withMockFetch(
+    async () =>
+      new Response(JSON.stringify({ ok: true, found: false, alertSent: false }), { status: 200 }),
+    async () => {
+      const res = await worker.fetch(
+        new Request("https://relay.example/api/check", {
+          method: "POST",
+          headers: { Cookie: cookiePair, Origin: "https://relay.example" },
+        }),
+        env,
+      );
+      assert.equal(res.status, 200);
+      const data = await res.json();
+      assert.equal(data.found, false);
+      assert.equal(data.code.value, "741852");
+      assert.equal(data.pendingRequest, null);
+    },
+  );
 });
 
 test("on-demand scan does not overwrite manual code or resurrect cleared pending request", async () => {

@@ -53,7 +53,7 @@ function stripFooterDisclaimers(text) {
   if (!text) return "";
   return String(text)
     .replace(/if this wasn['’]?t you[\s\S]{0,260}?(\.|$)/gi, " ")
-    .replace(/if you didn['’]?t (try to log ?in|log ?in|request this|ask for this)[\s\S]{0,260}?(\.|$)/gi, " ")
+    .replace(/if you didn['’]?t (try to log ?in|log ?in|do this|request this|ask for this)[\s\S]{0,260}?(\.|$)/gi, " ")
     .replace(/didn['’]?t request this\?[\s\S]{0,200}?(\.|$)/gi, " ")
     .replace(/not you\?[\s\S]{0,200}?(\.|$)/gi, " ")
     .replace(/you can ignore this (email|message)[\s\S]{0,160}?(\.|$)/gi, " ");
@@ -71,13 +71,13 @@ function extractInstagramCode(subject, body) {
   }
 
   var loginIntentPattern =
-    /\b(log ?in|logging in|login code|two-factor|authentication code|verification code|security code|confirmation code|verify your login|one-time)\b/i;
+    /\b(log ?in|logging in|login code|two-factor|authentication code|verification code|security code|confirmation code|verify your login|verify your account|confirm your identity|confirm it['’]?s you|verify it['’]?s you|one-time)\b/i;
   if (!loginIntentPattern.test(combined)) {
     return null;
   }
 
   var contextualMatch = combined.match(
-    /(?:code|login|verification|authentication|security|confirmation)[^0-9]{0,24}(?<!\d)(\d{8}|\d{6})(?!\d)/i,
+    /(?:code|login|verification|authentication|security|confirmation)[^0-9]{0,60}(?<!\d)(\d{8}|\d{6})(?!\d)/i,
   );
   if (contextualMatch) {
     return contextualMatch[1];
@@ -155,12 +155,14 @@ function sendAlertEmail(cfg, requestedAt) {
   return true;
 }
 
-function collectUnprocessedMessages(processedIds, maxAgeMs) {
+function collectUnprocessedMessages(processedIds, maxAgeMs, includeProcessed) {
   var nowMs = Date.now();
   var cutoffMs = nowMs - maxAgeMs;
   var seen = {};
-  for (var i = 0; i < processedIds.length; i++) {
-    seen[processedIds[i]] = true;
+  if (!includeProcessed) {
+    for (var i = 0; i < processedIds.length; i++) {
+      seen[processedIds[i]] = true;
+    }
   }
 
   var threads = GmailApp.search(GMAIL_QUERY, 0, 20);
@@ -217,12 +219,53 @@ function doPost(e) {
     return jsonResponse({ ok: true, alertSent: alertOk });
   }
 
+  if (payload.action === "diagnose") {
+    var dProcessed = loadProcessedIds(cfg.props);
+    var dSeen = {};
+    for (var di = 0; di < dProcessed.length; di++) dSeen[dProcessed[di]] = true;
+    var dThreads = GmailApp.search(GMAIL_QUERY, 0, 10);
+    var dSenderMatches = 0;
+    var dNewest = null;
+    for (var dt = 0; dt < dThreads.length; dt++) {
+      var dMsgs = dThreads[dt].getMessages();
+      for (var dm = 0; dm < dMsgs.length; dm++) {
+        var dMsg = dMsgs[dm];
+        if (!isInstagramMailSender(dMsg.getFrom())) continue;
+        dSenderMatches += 1;
+        var dTime = dMsg.getDate().getTime();
+        if (!dNewest || dTime > dNewest.time) {
+          dNewest = {
+            time: dTime,
+            ageSec: Math.round((Date.now() - dTime) / 1000),
+            alreadyProcessed: Boolean(dSeen[dMsg.getId()]),
+            codeMatched: Boolean(
+              extractInstagramCode(dMsg.getSubject() || "", dMsg.getPlainBody() || dMsg.getBody() || ""),
+            ),
+          };
+        }
+      }
+    }
+    return jsonResponse({
+      ok: true,
+      threadCount: dThreads.length,
+      senderMatches: dSenderMatches,
+      newest: dNewest
+        ? {
+            ageSec: dNewest.ageSec,
+            alreadyProcessed: dNewest.alreadyProcessed,
+            codeMatched: dNewest.codeMatched,
+          }
+        : null,
+    });
+  }
+
   if (payload.action === "check_code") {
     var requestedMaxAge = Number(payload.maxAgeMs);
     var maxAgeMs =
       isFinite(requestedMaxAge) && requestedMaxAge > 0
         ? Math.min(requestedMaxAge, MAX_ALLOWED_AGE_MS)
         : DEFAULT_MAX_AGE_MS;
+    var includeProcessed = payload.includeProcessed === true;
 
     var lock = LockService.getScriptLock();
     var hasLock = lock.tryLock(5000);
@@ -233,19 +276,26 @@ function doPost(e) {
     var latestMatch = null;
     try {
       var processedIds = loadProcessedIds(cfg.props);
-      var messages = collectUnprocessedMessages(processedIds, maxAgeMs);
+      var existingSet = {};
+      for (var ei = 0; ei < processedIds.length; ei++) existingSet[processedIds[ei]] = true;
+      var messages = collectUnprocessedMessages(processedIds, maxAgeMs, includeProcessed);
       var updatedIds = processedIds.slice();
+      var added = false;
 
       for (var i = 0; i < messages.length; i++) {
         var msg = messages[i];
         var code = extractInstagramCode(msg.subject, msg.body);
-        updatedIds.push(msg.id);
+        if (!existingSet[msg.id]) {
+          updatedIds.push(msg.id);
+          existingSet[msg.id] = true;
+          added = true;
+        }
         if (code) {
           latestMatch = { code: code, receivedAt: msg.receivedAt };
         }
       }
 
-      if (messages.length > 0) {
+      if (added) {
         saveProcessedIds(cfg.props, updatedIds);
       }
     } finally {

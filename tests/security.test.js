@@ -24,6 +24,9 @@ import {
   clearLoginFailures,
   getRequestCooldownRemaining,
   setRequestCooldown,
+  CHECK_COOLDOWN_SECONDS,
+  getCheckCooldownRemaining,
+  setCheckCooldown,
 } from "../src/store.js";
 import { createMockKV } from "./helpers/mock-kv.js";
 
@@ -255,4 +258,16 @@ test("request cooldown reports remaining seconds and expires after 60s", async (
   await setRequestCooldown(kv, now);
   assert.equal(await getRequestCooldownRemaining(kv, now + 15_000), 45);
   assert.equal(await getRequestCooldownRemaining(kv, now + 60_000), 0);
+});
+
+test("check cooldown stores KV TTL >= 60 and expires accurately after 5s", async () => {
+  const now = 1_700_000_000_000;
+  const kv = createMockKV(() => now);
+
+  assert.equal(CHECK_COOLDOWN_SECONDS, 5);
+  assert.equal(await getCheckCooldownRemaining(kv, now), 0);
+  await setCheckCooldown(kv, now);
+  assert.equal(kv._ttls.get("ratelimit:check"), 60);
+  assert.equal(await getCheckCooldownRemaining(kv, now + 2_000), 3);
+  assert.equal(await getCheckCooldownRemaining(kv, now + 5_000), 0);
 });

@@ -277,6 +277,79 @@ test("extractInstagramCode allows real login emails with varied footer disclaime
     ),
     "834567",
   );
+  // Real Instagram templates with >24 chars between keyword and digits
+  assert.equal(
+    sandbox.extractInstagramCode(
+      "Verify your account",
+      "Someone tried to log in to your Instagram account. Please use the following code to confirm your identity: 418273\nIf you didn't do this, change your password.",
+    ),
+    "418273",
+  );
+  assert.equal(
+    sandbox.extractInstagramCode(
+      "Instagram",
+      "Please enter the following code to log in to your account:\n\n529384",
+    ),
+    "529384",
+  );
+  assert.equal(
+    sandbox.extractInstagramCode(
+      "Confirm it's you",
+      "Use this verification code to confirm it's you on Instagram:\n630495",
+    ),
+    "630495",
+  );
+});
+
+test("doPost check_code supports includeProcessed for manual Fetch latest code button", () => {
+  const now = 1_700_000_000_000;
+  const env = loadAppsScript({
+    nowMs: now,
+    props: {
+      RELAY_URL: "https://relay.example",
+      INGEST_SECRET: "top-secret",
+      PROCESSED_IDS: JSON.stringify(["msg-already-seen"]),
+    },
+    threads: [
+      [
+        {
+          id: "msg-already-seen",
+          receivedAt: now - 30_000,
+          subject: "Verify your account",
+          plainBody: "Please use the following code to confirm your identity: 418273",
+        },
+      ],
+    ],
+  });
+
+  // Default skips already-processed message
+  const normal = parseOutput(
+    env.sandbox.doPost({
+      postData: {
+        contents: JSON.stringify({
+          secret: "top-secret",
+          action: "check_code",
+          maxAgeMs: 300_000,
+        }),
+      },
+    }),
+  );
+  assert.equal(normal.found, false);
+
+  // includeProcessed: true re-fetches the latest matching code inside maxAgeMs
+  const refetch = parseOutput(
+    env.sandbox.doPost({
+      postData: {
+        contents: JSON.stringify({
+          secret: "top-secret",
+          action: "check_code",
+          maxAgeMs: 300_000,
+          includeProcessed: true,
+        }),
+      },
+    }),
+  );
+  assert.deepEqual(refetch, { ok: true, found: true, code: "418273", receivedAt: now - 30_000 });
 });
 
 test("collectUnprocessedMessages rejects spoofed sender display names and domain prefixes", () => {

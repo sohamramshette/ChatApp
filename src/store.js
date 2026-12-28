@@ -1,12 +1,14 @@
 export const LOGIN_MAX_ATTEMPTS = 10;
 export const LOGIN_WINDOW_SECONDS = 900;
 export const REQUEST_COOLDOWN_SECONDS = 60;
+export const CHECK_COOLDOWN_SECONDS = 5;
 export const MAX_ON_DEMAND_SCANS = 8;
 export const ON_DEMAND_MIN_INTERVAL_MS = 15_000;
 
 const CODE_KEY = "code:latest";
 const PENDING_KEY = "request:pending";
 const REQUEST_COOLDOWN_KEY = "ratelimit:request";
+const CHECK_COOLDOWN_KEY = "ratelimit:check";
 
 function loginRateKey(ip) {
   return `ratelimit:login:${ip}`;
@@ -111,17 +113,33 @@ export async function clearLoginFailures(kv, ip) {
   await kv.delete(loginRateKey(ip));
 }
 
-export async function getRequestCooldownRemaining(kv, nowMs = Date.now()) {
-  const raw = await kv.get(REQUEST_COOLDOWN_KEY);
+async function getCooldownRemaining(kv, key, cooldownSeconds, nowMs) {
+  const raw = await kv.get(key);
   const startedAt = Number.parseInt(String(raw ?? ""), 10);
   if (!Number.isFinite(startedAt)) return 0;
-  const remainingMs = startedAt + REQUEST_COOLDOWN_SECONDS * 1000 - nowMs;
+  const remainingMs = startedAt + cooldownSeconds * 1000 - nowMs;
   if (remainingMs <= 0) return 0;
   return Math.ceil(remainingMs / 1000);
 }
 
-export async function setRequestCooldown(kv, nowMs = Date.now()) {
-  await kv.put(REQUEST_COOLDOWN_KEY, String(nowMs), {
-    expirationTtl: REQUEST_COOLDOWN_SECONDS,
+async function setCooldown(kv, key, cooldownSeconds, nowMs) {
+  await kv.put(key, String(nowMs), {
+    expirationTtl: Math.max(60, cooldownSeconds),
   });
+}
+
+export async function getRequestCooldownRemaining(kv, nowMs = Date.now()) {
+  return getCooldownRemaining(kv, REQUEST_COOLDOWN_KEY, REQUEST_COOLDOWN_SECONDS, nowMs);
+}
+
+export async function setRequestCooldown(kv, nowMs = Date.now()) {
+  await setCooldown(kv, REQUEST_COOLDOWN_KEY, REQUEST_COOLDOWN_SECONDS, nowMs);
+}
+
+export async function getCheckCooldownRemaining(kv, nowMs = Date.now()) {
+  return getCooldownRemaining(kv, CHECK_COOLDOWN_KEY, CHECK_COOLDOWN_SECONDS, nowMs);
+}
+
+export async function setCheckCooldown(kv, nowMs = Date.now()) {
+  await setCooldown(kv, CHECK_COOLDOWN_KEY, CHECK_COOLDOWN_SECONDS, nowMs);
 }
