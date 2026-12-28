@@ -53,7 +53,9 @@ function stripFooterDisclaimers(text) {
   if (!text) return "";
   return String(text)
     .replace(/if this wasn['’]?t you[\s\S]{0,260}?(\.|$)/gi, " ")
-    .replace(/if you didn['’]?t (try to log in|request this|ask for this)[\s\S]{0,260}?(\.|$)/gi, " ")
+    .replace(/if you didn['’]?t (try to log ?in|log ?in|request this|ask for this)[\s\S]{0,260}?(\.|$)/gi, " ")
+    .replace(/didn['’]?t request this\?[\s\S]{0,200}?(\.|$)/gi, " ")
+    .replace(/not you\?[\s\S]{0,200}?(\.|$)/gi, " ")
     .replace(/you can ignore this (email|message)[\s\S]{0,160}?(\.|$)/gi, " ");
 }
 
@@ -63,7 +65,7 @@ function extractInstagramCode(subject, body) {
   var combined = stripFooterDisclaimers(cleanSubject + "\n" + cleanBody);
 
   var nonLoginPattern =
-    /\b(reset your (?:instagram )?password|password reset|change your email|confirm your new email|new email address|change your phone|delete your (?:instagram )?account|deactivate your (?:instagram )?account)\b/i;
+    /\b(reset your (?:instagram )?password|password reset|forgot your password|change your (?:instagram )?password|change your email|update your email|confirm your new email|new email address|verify your email|change your phone|add a phone number|verify your phone|delete your (?:instagram )?account|deactivate your (?:instagram )?account)\b/i;
   if (nonLoginPattern.test(combined)) {
     return null;
   }
@@ -82,14 +84,17 @@ function extractInstagramCode(subject, body) {
   }
 
   var leadingMatch = combined.match(
-    /(?<!\d)(\d{8}|\d{6})(?!\d)[^0-9]{0,24}\b(?:is your|code)\b/i,
+    /(?<!\d)(\d{8}|\d{6})(?!\d)[^0-9]{0,24}\b(?:is your|code|to log ?in)\b/i,
   );
-  if (leadingMatch) {
-    return leadingMatch[1];
-  }
+  return leadingMatch ? leadingMatch[1] : null;
+}
 
-  var fallbackMatch = combined.match(/(?<!\d)(\d{8}|\d{6})(?!\d)/);
-  return fallbackMatch ? fallbackMatch[1] : null;
+function isInstagramMailSender(fromHeader) {
+  if (!fromHeader) return false;
+  var text = String(fromHeader).trim();
+  var angleMatch = text.match(/<([^>]+)>/);
+  var address = (angleMatch ? angleMatch[1] : text).trim().toLowerCase();
+  return address.endsWith("@mail.instagram.com");
 }
 
 function jsonResponse(obj) {
@@ -128,7 +133,10 @@ function saveProcessedIds(props, ids) {
 }
 
 function sendAlertEmail(cfg, requestedAt) {
-  var to = cfg.alertToEmail || Session.getActiveUser().getEmail();
+  var to =
+    cfg.alertToEmail ||
+    Session.getEffectiveUser().getEmail() ||
+    Session.getActiveUser().getEmail();
   if (!to) {
     return false;
   }
@@ -163,6 +171,7 @@ function collectUnprocessedMessages(processedIds, maxAgeMs) {
       var msg = threadMsgs[m];
       var id = msg.getId();
       if (seen[id]) continue;
+      if (!isInstagramMailSender(msg.getFrom())) continue;
       seen[id] = true;
       var receivedAt = msg.getDate().getTime();
       if (receivedAt < cutoffMs || receivedAt > nowMs + 60000) continue;
@@ -215,22 +224,32 @@ function doPost(e) {
         ? Math.min(requestedMaxAge, MAX_ALLOWED_AGE_MS)
         : DEFAULT_MAX_AGE_MS;
 
-    var processedIds = loadProcessedIds(cfg.props);
-    var messages = collectUnprocessedMessages(processedIds, maxAgeMs);
-    var latestMatch = null;
-    var updatedIds = processedIds.slice();
-
-    for (var i = 0; i < messages.length; i++) {
-      var msg = messages[i];
-      var code = extractInstagramCode(msg.subject, msg.body);
-      updatedIds.push(msg.id);
-      if (code) {
-        latestMatch = { code: code, receivedAt: msg.receivedAt };
-      }
+    var lock = LockService.getScriptLock();
+    var hasLock = lock.tryLock(5000);
+    if (!hasLock) {
+      return jsonResponse({ ok: true, found: false, alertSent: false });
     }
 
-    if (messages.length > 0) {
-      saveProcessedIds(cfg.props, updatedIds);
+    var latestMatch = null;
+    try {
+      var processedIds = loadProcessedIds(cfg.props);
+      var messages = collectUnprocessedMessages(processedIds, maxAgeMs);
+      var updatedIds = processedIds.slice();
+
+      for (var i = 0; i < messages.length; i++) {
+        var msg = messages[i];
+        var code = extractInstagramCode(msg.subject, msg.body);
+        updatedIds.push(msg.id);
+        if (code) {
+          latestMatch = { code: code, receivedAt: msg.receivedAt };
+        }
+      }
+
+      if (messages.length > 0) {
+        saveProcessedIds(cfg.props, updatedIds);
+      }
+    } finally {
+      lock.releaseLock();
     }
 
     if (latestMatch) {
@@ -260,38 +279,45 @@ function syncRelay() {
   }
 
   var authHeaders = { Authorization: "Bearer " + cfg.ingestSecret };
-  var processedIds = loadProcessedIds(cfg.props);
-  var messages = collectUnprocessedMessages(processedIds, DEFAULT_MAX_AGE_MS);
-  var updatedIds = processedIds.slice();
-  var dirty = false;
+  var lock = LockService.getScriptLock();
+  if (lock.tryLock(5000)) {
+    try {
+      var processedIds = loadProcessedIds(cfg.props);
+      var messages = collectUnprocessedMessages(processedIds, DEFAULT_MAX_AGE_MS);
+      var updatedIds = processedIds.slice();
+      var dirty = false;
 
-  for (var i = 0; i < messages.length; i++) {
-    var msg = messages[i];
-    var code = extractInstagramCode(msg.subject, msg.body);
-    if (!code) {
-      updatedIds.push(msg.id);
-      dirty = true;
-      continue;
+      for (var i = 0; i < messages.length; i++) {
+        var msg = messages[i];
+        var code = extractInstagramCode(msg.subject, msg.body);
+        if (!code) {
+          updatedIds.push(msg.id);
+          dirty = true;
+          continue;
+        }
+
+        var res = UrlFetchApp.fetch(cfg.relayUrl + "/api/ingest/code", {
+          method: "post",
+          contentType: "application/json",
+          headers: authHeaders,
+          payload: JSON.stringify({ code: code, receivedAt: msg.receivedAt }),
+          muteHttpExceptions: true,
+        });
+        var status = res.getResponseCode();
+        if (status >= 200 && status < 300) {
+          updatedIds.push(msg.id);
+          dirty = true;
+        } else {
+          Logger.log("Ingest HTTP status: " + status);
+        }
+      }
+
+      if (dirty) {
+        saveProcessedIds(cfg.props, updatedIds);
+      }
+    } finally {
+      lock.releaseLock();
     }
-
-    var res = UrlFetchApp.fetch(cfg.relayUrl + "/api/ingest/code", {
-      method: "post",
-      contentType: "application/json",
-      headers: authHeaders,
-      payload: JSON.stringify({ code: code, receivedAt: msg.receivedAt }),
-      muteHttpExceptions: true,
-    });
-    var status = res.getResponseCode();
-    if (status >= 200 && status < 300) {
-      updatedIds.push(msg.id);
-      dirty = true;
-    } else {
-      Logger.log("Ingest HTTP status: " + status);
-    }
-  }
-
-  if (dirty) {
-    saveProcessedIds(cfg.props, updatedIds);
   }
 
   var pendingRes = UrlFetchApp.fetch(cfg.relayUrl + "/api/ingest/pending-request", {

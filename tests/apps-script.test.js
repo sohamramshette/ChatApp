@@ -12,6 +12,7 @@ function loadAppsScript({
   fetchHandler = () => ({ status: 200, body: "{}" }),
   nowMs = 1_700_000_000_000,
   activeUserEmail = "owner@gmail.com",
+  effectiveUserEmail = "owner@gmail.com",
 } = {}) {
   const scriptSource = fs.readFileSync(SCRIPT_PATH, "utf8");
   const propMap = new Map(Object.entries(props));
@@ -19,6 +20,8 @@ function loadAppsScript({
   const fetchCalls = [];
   const triggers = [];
   let gmailSearchCalls = 0;
+  let lockAcquireCalls = 0;
+  let lockReleaseCalls = 0;
 
   class MockDate extends Date {
     constructor(...args) {
@@ -43,6 +46,20 @@ function loadAppsScript({
     Session: {
       getActiveUser: () => ({
         getEmail: () => activeUserEmail,
+      }),
+      getEffectiveUser: () => ({
+        getEmail: () => effectiveUserEmail,
+      }),
+    },
+    LockService: {
+      getScriptLock: () => ({
+        tryLock: () => {
+          lockAcquireCalls += 1;
+          return true;
+        },
+        releaseLock: () => {
+          lockReleaseCalls += 1;
+        },
       }),
     },
     GmailApp: {
@@ -125,6 +142,7 @@ function loadAppsScript({
     fetchCalls,
     triggers,
     getGmailSearchCalls: () => gmailSearchCalls,
+    getLockCounts: () => ({ acquired: lockAcquireCalls, released: lockReleaseCalls }),
   };
 }
 
@@ -222,6 +240,91 @@ test("extractInstagramCode rejects non-login security codes, marketing, and spac
     ),
     null,
   );
+  // Broader non-login security phrasing
+  for (const [subj, body] of [
+    ["Forgot your password?", "Use code 123456 to regain access."],
+    ["Change your password", "Verification code 234567."],
+    ["Update your email address", "Confirmation code 345678."],
+    ["Verify your email on Instagram", "Enter code 456789 to verify your email."],
+    ["Add a phone number", "Security code 567890."],
+    ["Verify your phone number", "Verification code 678901."],
+    ["Receipt for order 889900", "Thanks for reading. Log in to manage preferences."],
+  ]) {
+    assert.equal(sandbox.extractInstagramCode(subj, body), null, `should reject: ${subj}`);
+  }
+});
+
+test("extractInstagramCode allows real login emails with varied footer disclaimers", () => {
+  const { sandbox } = loadAppsScript();
+  assert.equal(
+    sandbox.extractInstagramCode(
+      "New login to Instagram",
+      "Use login code 612345.\n\nDidn't request this? Reset your password.",
+    ),
+    "612345",
+  );
+  assert.equal(
+    sandbox.extractInstagramCode(
+      "Instagram login code",
+      "Your verification code is 723456. If you didn't log in, reset your password.",
+    ),
+    "723456",
+  );
+  assert.equal(
+    sandbox.extractInstagramCode(
+      "Log in to Instagram",
+      "Use 834567 to log in. Not you? Change your password.",
+    ),
+    "834567",
+  );
+});
+
+test("collectUnprocessedMessages rejects spoofed sender display names and domain prefixes", () => {
+  const now = 1_700_000_000_000;
+  const env = loadAppsScript({
+    nowMs: now,
+    props: { RELAY_URL: "https://relay.example", INGEST_SECRET: "top-secret" },
+    threads: [
+      [
+        {
+          id: "spoof-1",
+          receivedAt: now - 10_000,
+          from: '"mail.instagram.com" <attacker@evil.com>',
+          subject: "Instagram login code",
+          plainBody: "Your login code is 111111.",
+        },
+        {
+          id: "spoof-2",
+          receivedAt: now - 9_000,
+          from: "security@mail.instagram.com.evil.com",
+          subject: "Instagram login code",
+          plainBody: "Your login code is 222222.",
+        },
+        {
+          id: "real-1",
+          receivedAt: now - 5_000,
+          from: "Instagram <security@MAIL.INSTAGRAM.COM>",
+          subject: "Instagram login code",
+          plainBody: "Your login code is 333333.",
+        },
+      ],
+    ],
+  });
+
+  const res = parseOutput(
+    env.sandbox.doPost({
+      postData: {
+        contents: JSON.stringify({
+          secret: "top-secret",
+          action: "check_code",
+          maxAgeMs: 300_000,
+        }),
+      },
+    }),
+  );
+  assert.deepEqual(res, { ok: true, found: true, code: "333333", receivedAt: now - 5_000 });
+  assert.equal(env.getLockCounts().acquired, 1);
+  assert.equal(env.getLockCounts().released, 1);
 });
 
 test("doGet always rejects without touching Gmail", () => {
@@ -366,8 +469,10 @@ test("doPost check_code ignores stale emails and sends alert email when sendAler
   assert.doesNotMatch(env.sentEmails[0].body, /987654/);
 });
 
-test("doPost send_alert sends alert email pointing to /admin", () => {
+test("doPost send_alert uses effectiveUser email when activeUser is empty in anonymous Web App", () => {
   const env = loadAppsScript({
+    activeUserEmail: "",
+    effectiveUserEmail: "owner@gmail.com",
     props: { RELAY_URL: "https://relay.example", INGEST_SECRET: "top-secret" },
   });
   const res = parseOutput(

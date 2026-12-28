@@ -199,6 +199,8 @@ test("saveCode clamps future timestamp, enforces KV TTL >= 60, enforces exact ex
   assert.deepEqual(stale, { ok: true, ignored: "expired" });
   assert.equal((await getActiveCode(kv, now)).value, "112233");
 
+  // Clear active code before testing < 60s remaining TTL on a standalone email
+  await clearCode(kv);
   // < 60s remaining still writes expirationTtl: 60 and expires accurately at expiresAt
   const almostExpired = await saveCode(kv, {
     code: "445566",
@@ -213,6 +215,17 @@ test("saveCode clamps future timestamp, enforces KV TTL >= 60, enforces exact ex
   assert.equal(await getActiveCode(kv, now + 30_000), null);
 
   await saveCode(kv, { code: "778899", source: "manual", createdAtMs: now, ttlSeconds: 300, nowMs: now });
+  // Still-unexpired older email must NOT overwrite a newer active code
+  const older = await saveCode(kv, {
+    code: "123123",
+    source: "email",
+    createdAtMs: now - 60_000,
+    ttlSeconds: 300,
+    nowMs: now,
+  });
+  assert.deepEqual(older, { ok: true, ignored: "older" });
+  assert.equal((await getActiveCode(kv, now)).value, "778899");
+
   await clearCode(kv);
   assert.equal(await getActiveCode(kv, now), null);
   await clearPendingRequest(kv);

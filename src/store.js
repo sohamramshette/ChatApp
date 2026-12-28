@@ -45,6 +45,12 @@ export async function saveCode(kv, { code, source, createdAtMs, ttlSeconds, nowM
   if (expiresAt <= nowMs) {
     return { ok: true, ignored: "expired" };
   }
+  if (source === "email") {
+    const existing = await getActiveCode(kv, nowMs);
+    if (existing && existing.createdAt > createdAt) {
+      return { ok: true, ignored: "older" };
+    }
+  }
   const kvTtl = Math.max(60, Math.ceil((expiresAt - nowMs) / 1000));
   const record = { code, source, createdAt, expiresAt };
   await kv.put(CODE_KEY, JSON.stringify(record), { expirationTtl: kvTtl });

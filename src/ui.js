@@ -317,6 +317,16 @@ p {
 .hidden {
   display: none;
 }
+
+.sr-only {
+  position: fixed;
+  left: -9999px;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
 `;
 
 export const PARTNER_JS = `
@@ -348,6 +358,7 @@ export const PARTNER_JS = `
   var tickTimer = null;
   var cooldownUntilMs = 0;
   var copyResetTimer = null;
+  var lastAlertMode = null;
 
   function serverNow() {
     return Date.now() + clockOffsetMs;
@@ -370,6 +381,7 @@ export const PARTNER_JS = `
     stopLoops();
     activeCode = null;
     pendingRequest = null;
+    lastAlertMode = null;
     lockCard.classList.remove("hidden");
     appCard.classList.add("hidden");
     lockBtn.classList.add("hidden");
@@ -415,10 +427,21 @@ export const PARTNER_JS = `
 
       if (pendingRequest) {
         requestStatus.classList.remove("hidden");
-        requestStatus.textContent = pendingRequest.autoChecking
-          ? "Checking Gmail automatically\u2026 alert sent if needed."
-          : "Request sent \u2014 waiting for a code.";
-      } else if (!requestStatus.dataset.sticky) {
+        if (lastAlertMode === "instant") {
+          requestStatus.textContent = pendingRequest.autoChecking
+            ? "Alert email sent \u2014 checking Gmail automatically."
+            : "Alert email sent \u2014 waiting for a code.";
+        } else if (lastAlertMode === "queued") {
+          requestStatus.textContent = pendingRequest.autoChecking
+            ? "Checking Gmail automatically\u2026 request queued."
+            : "Request queued \u2014 waiting for a code.";
+        } else {
+          requestStatus.textContent = pendingRequest.autoChecking
+            ? "Checking Gmail automatically\u2026 alert sent if needed."
+            : "Request sent \u2014 waiting for a code.";
+        }
+      } else {
+        lastAlertMode = null;
         requestStatus.classList.add("hidden");
         requestStatus.textContent = "";
       }
@@ -459,7 +482,7 @@ export const PARTNER_JS = `
       activeCode = data.code || null;
       pendingRequest = data.pendingRequest || null;
       if (activeCode) {
-        delete requestStatus.dataset.sticky;
+        lastAlertMode = null;
         actionError.textContent = "";
       }
       render();
@@ -476,11 +499,16 @@ export const PARTNER_JS = `
     var helper = document.createElement("textarea");
     helper.value = text;
     helper.setAttribute("readonly", "");
-    helper.className = "hidden";
+    helper.className = "sr-only";
     document.body.appendChild(helper);
     helper.select();
-    document.execCommand("copy");
-    document.body.removeChild(helper);
+    try {
+      if (!document.execCommand("copy")) {
+        throw new Error("Copy failed");
+      }
+    } finally {
+      document.body.removeChild(helper);
+    }
   }
 
   loginForm.addEventListener("submit", async function (event) {
@@ -577,27 +605,17 @@ export const PARTNER_JS = `
       if (data.found && data.code) {
         activeCode = data.code;
         pendingRequest = null;
-        delete requestStatus.dataset.sticky;
+        lastAlertMode = null;
         render();
         return;
       }
 
       cooldownUntilMs = Date.now() + (Number(data.cooldownSeconds) || 60) * 1000;
+      lastAlertMode = data.alertMode === "instant" ? "instant" : "queued";
       pendingRequest = {
         requestedAt: data.requestedAt,
         autoChecking: Boolean(data.autoChecking),
       };
-      requestStatus.dataset.sticky = "1";
-      requestStatus.classList.remove("hidden");
-      if (data.alertMode === "instant") {
-        requestStatus.textContent = data.autoChecking
-          ? "Alert email sent \u2014 checking Gmail automatically."
-          : "Alert email sent \u2014 waiting for a code.";
-      } else {
-        requestStatus.textContent = data.autoChecking
-          ? "Checking Gmail automatically\u2026 request queued."
-          : "Request queued \u2014 waiting for a code.";
-      }
       render();
     } catch (_err) {
       actionError.textContent = "Connection error. Please try again.";
@@ -689,6 +707,7 @@ export const ADMIN_JS = `
     stopLoops();
     activeCode = null;
     pendingRequest = null;
+    lastAlertMode = null;
     lockCard.classList.remove("hidden");
     adminCard.classList.add("hidden");
     lockBtn.classList.add("hidden");

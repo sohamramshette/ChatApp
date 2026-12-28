@@ -1,6 +1,8 @@
 import {
   MAX_ON_DEMAND_SCANS,
   ON_DEMAND_MIN_INTERVAL_MS,
+  getActiveCode,
+  getPendingRequest,
   normalizeCode,
   saveCode,
   savePendingRequest,
@@ -121,7 +123,11 @@ export async function maybeTriggerOnDemandScan(
     fetchFn,
   );
   if (!result.ok) {
-    return { code: null, pending: updatedPending };
+    const [latestCode, latestPending] = await Promise.all([
+      getActiveCode(kv, nowMs),
+      getPendingRequest(kv),
+    ]);
+    return { code: latestCode, pending: latestPending };
   }
 
   if (result.data.found === true) {
@@ -146,11 +152,19 @@ export async function maybeTriggerOnDemandScan(
     }
   }
 
-  if (result.data.alertSent === true && !updatedPending.alertSent) {
-    updatedPending.alertSent = true;
-    updatedPending.alertSentAt = nowMs;
-    await savePendingRequest(kv, updatedPending, config.requestTtlSeconds);
+  const [latestCode, latestPending] = await Promise.all([
+    getActiveCode(kv, nowMs),
+    getPendingRequest(kv),
+  ]);
+  if (latestCode || !latestPending) {
+    return { code: latestCode, pending: latestCode ? null : latestPending };
   }
 
-  return { code: null, pending: updatedPending };
+  if (result.data.alertSent === true && !latestPending.alertSent) {
+    latestPending.alertSent = true;
+    latestPending.alertSentAt = nowMs;
+    await savePendingRequest(kv, latestPending, config.requestTtlSeconds);
+  }
+
+  return { code: null, pending: latestPending };
 }

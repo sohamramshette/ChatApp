@@ -619,4 +619,109 @@ test("UI pages enforce strict zero-inline CSP, noindex, valid static JS, and no 
     assert.doesNotThrow(() => new Function(jsSource));
     assert.doesNotMatch(jsSource, /innerHTML/);
   }
+
+  // Partner clipboard fallback must not use display:none (.hidden) and must check execCommand return value
+  const partnerJs = await (await worker.fetch(new Request("https://relay.example/partner.js"), env)).text();
+  const cssText = await cssRes.text();
+  assert.match(cssText, /\.sr-only\s*\{/);
+  assert.doesNotMatch(partnerJs, /helper\.className\s*=\s*"hidden"/);
+  assert.match(partnerJs, /document\.execCommand\("copy"\)/);
+  assert.match(partnerJs, /if\s*\(!document\.execCommand\("copy"\)\)/);
+  // Sticky alertMode must survive render() instead of being overwritten by generic copy
+  assert.match(partnerJs, /lastAlertMode/);
+});
+
+test("on-demand scan does not overwrite manual code or resurrect cleared pending request", async () => {
+  const env = makeEnv({
+    APPS_SCRIPT_WEBHOOK_URL: "https://script.google.com/macros/s/demo/exec",
+  });
+  const { cookiePair: partnerCookie } = await login(env, "partner", "partner-pass-123");
+  const { cookiePair: adminCookie } = await login(env, "admin", "admin-pass-456");
+  const now = Date.now();
+
+  await env.RELAY_KV.put(
+    "request:pending",
+    JSON.stringify({
+      requestedAt: now - 30_000,
+      alertSent: false,
+      alertSentAt: null,
+      lastScanAt: now - 20_000,
+      scanCount: 1,
+    }),
+    { expirationTtl: 600 },
+  );
+
+  // While Apps Script scan is in flight, owner manually submits a code (which deletes request:pending)
+  await withMockFetch(
+    async () => {
+      await worker.fetch(
+        new Request("https://relay.example/api/admin/code", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Cookie: adminCookie,
+            Origin: "https://relay.example",
+          },
+          body: JSON.stringify({ code: "888888" }),
+        }),
+        env,
+      );
+      return new Response(JSON.stringify({ ok: true, found: false, alertSent: true }), { status: 200 });
+    },
+    async () => {
+      const res = await worker.fetch(
+        new Request("https://relay.example/api/code", { headers: { Cookie: partnerCookie } }),
+        env,
+      );
+      const data = await res.json();
+      assert.equal(data.code.value, "888888");
+      assert.equal(data.pendingRequest, null);
+    },
+  );
+
+  // request:pending must NOT have been resurrected by the stale scan response
+  assert.equal(await env.RELAY_KV.get("request:pending"), null);
+
+  // Also test stale email code returned during in-flight scan does NOT overwrite newer manual code
+  await env.RELAY_KV.delete("code:latest");
+  await env.RELAY_KV.put(
+    "request:pending",
+    JSON.stringify({
+      requestedAt: now - 30_000,
+      alertSent: true,
+      alertSentAt: now - 30_000,
+      lastScanAt: now - 20_000,
+      scanCount: 1,
+    }),
+    { expirationTtl: 600 },
+  );
+  await withMockFetch(
+    async () => {
+      await worker.fetch(
+        new Request("https://relay.example/api/admin/code", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Cookie: adminCookie,
+            Origin: "https://relay.example",
+          },
+          body: JSON.stringify({ code: "999111" }),
+        }),
+        env,
+      );
+      return new Response(
+        JSON.stringify({ ok: true, found: true, code: "111222", receivedAt: now - 60_000 }),
+        { status: 200 },
+      );
+    },
+    async () => {
+      const res = await worker.fetch(
+        new Request("https://relay.example/api/code", { headers: { Cookie: partnerCookie } }),
+        env,
+      );
+      const data = await res.json();
+      assert.equal(data.code.value, "999111");
+      assert.equal(data.pendingRequest, null);
+    },
+  );
 });
