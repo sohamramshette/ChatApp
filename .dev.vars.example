@@ -1,0 +1,12 @@
+# Copy this file to .dev.vars for local development (never commit .dev.vars)
+PARTNER_PASSCODE=change-me-partner-passcode
+ADMIN_PASSCODE=change-me-different-admin-passcode
+INGEST_SECRET=change-me-long-random-ingest-secret
+SESSION_SECRET=change-me-long-random-session-secret
+
+# Optional: Google Apps Script Web App /exec URL for instant on-demand Gmail checks
+# APPS_SCRIPT_WEBHOOK_URL=https://script.google.com/macros/s/REPLACE/exec
+
+# Optional: Resend instant email alerts (uses onboarding@resend.dev if no custom domain)
+# ALERT_TO_EMAIL=you@gmail.com
+# RESEND_API_KEY=re_xxxxxxxxx

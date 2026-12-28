@@ -1,0 +1,15 @@
+name = "login-code-relay"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+# Create your KV namespace with:
+#   npx wrangler kv namespace create RELAY_KV
+# Then uncomment and paste the returned id below:
+# [[kv_namespaces]]
+# binding = "RELAY_KV"
+# id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+[vars]
+CODE_TTL_SECONDS = "300"
+REQUEST_TTL_SECONDS = "600"
+RESEND_FROM_EMAIL = "onboarding@resend.dev"
